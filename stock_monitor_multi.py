@@ -2002,6 +2002,127 @@ def send_desktop_notification(title, message):
         pass
 
 
+# ==================== 共享价格缓存 ====================
+
+class SharedPriceCache:
+    """全局共享价格缓存，所有用户共用，避免重复获取
+
+    - 统一管理所有用户关注的股票价格
+    - 默认每 5 分钟刷新一次（可配置）
+    - 非交易时段保留最近的有效价格
+    """
+    _instance = None
+
+    @classmethod
+    def get_instance(cls):
+        if cls._instance is None:
+            cls._instance = cls()
+        return cls._instance
+
+    def __init__(self):
+        self.cache = {}
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread = None
+        self.interval_minutes = 5
+        self._all_symbols = {}
+
+    def start(self):
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        print(f"  🔄 共享价格缓存已启动（每 {self.interval_minutes} 分钟刷新）")
+
+    def stop(self):
+        self._stop_event.set()
+
+    def register_symbols(self, symbols_config):
+        for s in symbols_config:
+            sym = s["symbol"]
+            with self._lock:
+                self._all_symbols[sym] = s
+
+    def _collect_all_symbols(self):
+        all_cfgs = {}
+        with self._lock:
+            all_cfgs.update(self._all_symbols)
+        for username, monitor in monitors.items():
+            for s in monitor.get_stocks_config():
+                if s.get("enabled", True):
+                    all_cfgs[s["symbol"]] = s
+        with self._lock:
+            for sym, cfg in all_cfgs.items():
+                self._all_symbols[sym] = cfg
+        return all_cfgs
+
+    def _run(self):
+        setup_proxy(load_config())
+        while not self._stop_event.is_set():
+            try:
+                all_cfgs = self._collect_all_symbols()
+                if all_cfgs:
+                    print(f"\n  {'='*50}")
+                    print(f"  🔄 共享价格缓存刷新（{len(all_cfgs)} 只股票）...")
+                    for sym, cfg in all_cfgs.items():
+                        self._fetch_one(sym, cfg)
+                    print(f"  {'='*50}")
+            except Exception as e:
+                print(f"  ⚠️ 共享价格缓存刷新异常: {e}")
+            self._stop_event.wait(timeout=self.interval_minutes * 60)
+
+    def _fetch_one(self, symbol, stock_cfg):
+        market = stock_cfg.get("market", "US")
+        cached = self.cache.get(symbol)
+        force_until = load_config().get("force_monitor_until", "")
+        is_open = _is_market_open(market, force_until)
+
+        if not is_open and cached:
+            last_time = cached.get("time", "")
+            if last_time:
+                try:
+                    last_dt = datetime.strptime(last_time, "%Y-%m-%d %H:%M:%S")
+                    if (datetime.now() - last_dt).total_seconds() < 21600:
+                        return
+                except Exception:
+                    pass
+
+        config = load_config()
+        price, source = get_price(symbol, config.get("finnhub_api_key", ""), market, config)
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        if price is not None:
+            with self._lock:
+                self.cache[symbol] = {
+                    "price": price,
+                    "source": source,
+                    "time": now,
+                    "name": stock_cfg.get("name", symbol),
+                    "market": market,
+                }
+            if not is_open:
+                print(f"  [{now}] {symbol}: ${price}  |  非交易时段，缓存已更新  |  来源: {source}")
+            else:
+                print(f"  [{now}] {symbol}: ${price}  |  来源: {source}")
+        elif cached and not is_open:
+            print(f"  [{now}] ⏸️ {symbol} ({market}) 非交易时段，获取失败，保留旧缓存")
+        else:
+            print(f"  [{now}] ⚠️ {symbol} 获取价格失败")
+
+    def get_price(self, symbol):
+        with self._lock:
+            return self.cache.get(symbol)
+
+    def refresh_now(self):
+        all_cfgs = self._collect_all_symbols()
+        for sym, cfg in all_cfgs.items():
+            self._fetch_one(sym, cfg)
+
+
+shared_cache = SharedPriceCache()
+
+
 # ==================== 监控引擎 ====================
 
 class StockMonitor:
@@ -2013,7 +2134,7 @@ class StockMonitor:
             self.config = user_manager.load_user_config(username)
         else:
             self.config = load_config()
-        self.stock_status = {}  # {symbol: {price, source, time, alert_count}}
+        self.stock_status = {}
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
     
@@ -2122,7 +2243,8 @@ class StockMonitor:
             self.config.setdefault("stocks", []).append(new_stock)
             self._save_config()
 
-        # 在锁外立即执行一次价格获取，更新状态（这样网页刷新就能看到价格）
+        shared_cache.register_symbols([new_stock])
+
         if price is not None:
             self.stock_status[symbol] = {
                 "price": price,
@@ -2131,6 +2253,7 @@ class StockMonitor:
                 "name": final_name,
                 "market": market,
             }
+            shared_cache.cache[symbol] = self.stock_status[symbol].copy()
 
         return True, f"{final_name} ({symbol}) 已添加，区间 ${price_lower} ~ ${price_upper}"
 
@@ -2148,58 +2271,35 @@ class StockMonitor:
             return False, f"{symbol} 不存在"
 
     def check_single(self, stock_cfg):
-        """检查单只股票"""
+        """检查单只股票（从共享缓存读取价格，触发告警）"""
         symbol = stock_cfg["symbol"]
         if not stock_cfg.get("enabled", True):
             return
 
-        # 检查是否需要监控（开盘时间 或 强制监控）
         market = stock_cfg.get("market", "US")
+
+        cached = shared_cache.get_price(symbol)
+        if not cached:
+            return
+
+        price = cached.get("price")
+        source = cached.get("source", "")
+        if price is None:
+            return
+
+        self.stock_status[symbol] = cached.copy()
+
         force_until = self.config.get("force_monitor_until", "")
         is_open = _is_market_open(market, force_until)
 
-        if not is_open:
-            cached = self.stock_status.get(symbol)
-            if cached:
-                last_time = cached.get("time", "")
-                fresh = False
-                if last_time:
-                    try:
-                        last_dt = datetime.strptime(last_time, "%Y-%m-%d %H:%M:%S")
-                        fresh = (datetime.now() - last_dt).total_seconds() < 21600
-                    except Exception:
-                        pass
-                if fresh:
-                    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    print(f"  [{now_str}] ⏸️ {symbol} ({market}) 未开盘，缓存有效，跳过")
-                    return
-
-        price, source = get_price(symbol, self.config.get("finnhub_api_key", ""), stock_cfg.get("market", "US"), self.config)
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        if price is None:
-            print(f"  [{now}] ⚠️ {symbol} 获取价格失败")
-            return
-
-        # 更新状态
-        self.stock_status[symbol] = {
-            "price": price,
-            "source": source,
-            "time": now,
-            "name": stock_cfg.get("name", symbol),
-            "market": stock_cfg.get("market", "US"),
-        }
-
-        # 非交易时段只更新缓存，不触发警报
         if not is_open:
-            print(f"  [{now}] {symbol}: ${price}  |  非交易时段，仅更新缓存  |  来源: {source}")
             return
 
-        # 检查警报
         alerts = []
         upper = stock_cfg.get("price_upper")
         lower = stock_cfg.get("price_lower")
-        # 确保转为 float（JSON 可能存为字符串）
         try:
             upper = float(upper) if upper is not None else None
         except (ValueError, TypeError):
@@ -2213,7 +2313,6 @@ class StockMonitor:
         if lower and price < lower:
             alerts.append(f"📉 {symbol} 价格跌破下限！${price} < ${lower}")
 
-        # 打印状态
         status = "正常 ✅"
         if alerts:
             status = "警报 🚨"
@@ -2242,26 +2341,20 @@ class StockMonitor:
             send_notification(self.config, f"🚨 {symbol} 股价警报", html)
 
     def run_once(self):
-        """执行一轮检查（所有已启用的股票）"""
+        """执行一轮告警检查（从共享缓存读取价格）"""
         stocks = self.get_stocks_config()
-        print(f"\n  {'='*50}")
-        print(f"  📊 开始检查 {len(stocks)} 只股票...")
         for stock in stocks:
             self.check_single(stock)
-        print(f"  {'='*50}")
 
     def run(self):
-        """主监控循环"""
-        # 设置代理（每个线程独立设置）
-        setup_proxy(self.config)
-        
+        """主监控循环（仅检查告警，价格由 SharedPriceCache 统一获取）"""
+        shared_cache.register_symbols(self.get_stocks_config())
+
         interval = self.get_interval()
-        print(f"  ⏱️  每 {interval} 分钟检查一次")
-        print()
+        print(f"  ⏱️  [{self.username or '默认'}] 每 {interval} 分钟检查告警")
 
         while not self._stop_event.is_set():
             self.run_once()
-            # 每轮动态读取最新的 interval
             interval = self.get_interval()
             self._stop_event.wait(timeout=interval * 60)
 
@@ -2632,25 +2725,33 @@ class WebHandler(BaseHTTPRequestHandler):
         return monitor
 
     def _api_status(self):
-        """返回所有股票的实时状态"""
+        """返回所有股票的实时状态（从共享缓存读取）"""
         username, has_error = self._require_auth()
         if has_error:
             return
         monitor = self._get_or_create_monitor(username)
+        for s in monitor.get_stocks_config():
+            sym = s["symbol"]
+            cached = shared_cache.get_price(sym)
+            if cached:
+                monitor.stock_status[sym] = cached.copy()
         status = monitor.stock_status.copy()
         self._respond_json(200, {"stocks": status, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
 
     def _api_refresh(self):
-        """立即刷新所有股票价格（登录后首次加载时调用）
-        异步执行：立即返回，后台线程刷新价格，前端通过轮询 /api/status 获取结果
-        """
+        """立即刷新所有股票价格（触发共享缓存刷新）"""
         username, has_error = self._require_auth()
         if has_error:
             return
         monitor = self._get_or_create_monitor(username)
-        # 始终在后台刷新价格（即使有缓存，也确保数据新鲜）
+        shared_cache.register_symbols(monitor.get_stocks_config())
         def bg_refresh():
-            monitor.run_once()
+            shared_cache.refresh_now()
+            for s in monitor.get_stocks_config():
+                sym = s["symbol"]
+                cached = shared_cache.get_price(sym)
+                if cached:
+                    monitor.stock_status[sym] = cached.copy()
         threading.Thread(target=bg_refresh, daemon=True).start()
         status = monitor.stock_status.copy()
         self._respond_json(200, {"stocks": status, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "refreshing": True})
@@ -2815,6 +2916,11 @@ class WebHandler(BaseHTTPRequestHandler):
             feishu_app_id = config.get("feishu_app_id", "")
             feishu_app_secret = config.get("feishu_app_secret", "")
             stocks = monitor.get_stocks_config()
+            for s in stocks:
+                sym = s["symbol"]
+                cached = shared_cache.get_price(sym)
+                if cached:
+                    monitor.stock_status[sym] = cached.copy()
             status = monitor.stock_status
 
             # 筛选启用了简报的股票
@@ -2938,8 +3044,11 @@ class WebHandler(BaseHTTPRequestHandler):
         price_upper = stock_cfg.get("price_upper", 0)
         # 若价格为 0（新启动/非交易时段无缓存），立即强制刷新一次
         if price <= 0:
-            monitor.run_once()
-            price = monitor.stock_status.get(symbol, {}).get("price", 0)
+            shared_cache.refresh_now()
+            cached = shared_cache.get_price(symbol)
+            if cached:
+                monitor.stock_status[symbol] = cached.copy()
+                price = cached.get("price", 0)
         # 调用豆包预测
         success, text = predict_stock_trend(symbol, name, market, price, price_lower, price_upper)
         if success:
@@ -3942,6 +4051,11 @@ def _generate_global_briefing():
                     continue
                 
                 stocks = monitor.get_stocks_config()
+                for s in stocks:
+                    sym = s["symbol"]
+                    cached = shared_cache.get_price(sym)
+                    if cached:
+                        monitor.stock_status[sym] = cached.copy()
                 status = monitor.stock_status
                 
                 # 筛选启用了简报的股票
@@ -4226,6 +4340,9 @@ def main():
     # 启动定时简报调度器
     _start_briefing_scheduler()
     print("  📋 每日简报已启用（早8点、晚8点自动发送）")
+
+    # 启动共享价格缓存
+    shared_cache.start()
     print()
 
     print("  按 Ctrl+C 停止监控")
