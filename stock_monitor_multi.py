@@ -888,7 +888,9 @@ def fetch_yahoo_direct(symbol):
     """Yahoo Finance v8 API（直接 HTTP，支持盘前盘后价格）
 
     使用 1 分钟 K 线 + includePrePost=true，可获取盘前盘后数据
+    港股代码：Yahoo Finance 不认前导零（02513.HK -> 2513.HK），需自动转换
     """
+    yahoo_symbol = _strip_hk_leading_zeros(symbol)
     try:
         session = http_requests.Session()
         session.headers.update(_random_headers())
@@ -902,9 +904,8 @@ def fetch_yahoo_direct(symbol):
         if not crumb:
             return None, "无法获取 crumb"
 
-        # 使用 1 分钟 K 线 + includePrePost=true（包含盘前盘后数据）
         quote_resp = session.get(
-            f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}"
             f"?interval=1m&range=1d&includePrePost=true&crumb={crumb}",
             timeout=15,
         )
@@ -947,12 +948,13 @@ def fetch_yfinance(symbol):
     prepost=True 会返回 extended hours 数据（盘前 4:00-9:30 + 盘后 16:00-20:00 ET）
     yfinance 通过环境变量 HTTP_PROXY/HTTPS_PROXY 使用代理，不需要显式传递
 
-    代码格式：直接使用 symbol，不做额外转换（美股已由 _normalize_symbol 去掉 .US）
+    港股代码：Yahoo Finance 不认前导零（02513.HK -> 2513.HK），需自动转换
     """
     if yf is None:
         return None, "yfinance 未安装 (pip3 install yfinance)"
+    yf_symbol = _strip_hk_leading_zeros(symbol)
     try:
-        ticker = yf.Ticker(symbol)
+        ticker = yf.Ticker(yf_symbol)
         # 优先用 1 分钟 K 线（包含盘前盘后）
         hist = ticker.history(period="1d", interval="1m", prepost=True)
         if hist is not None and not hist.empty:
@@ -974,7 +976,7 @@ def fetch_yfinance(symbol):
         return None, f"yfinance history失败: {e}"
     # 备用：用 info 获取
     try:
-        info = yf.Ticker(symbol).info
+        info = yf.Ticker(yf_symbol).info
         for key in ["currentPrice", "regularMarketPrice", "previousClose"]:
             price = info.get(key)
             if price and price > 0:
@@ -1274,7 +1276,7 @@ def fetch_stock_name(symbol, market, finnhub_api_key=""):
     # 2. 港股：用yfinance获取中文名
     if market == "HK" and yf is not None:
         try:
-            info = yf.Ticker(symbol).info
+            info = yf.Ticker(_strip_hk_leading_zeros(symbol)).info
             name = info.get("shortName") or info.get("longName") or info.get("symbol", "")
             if name and re.search(r'[\u4e00-\u9fff]', name):
                 return name
@@ -1390,6 +1392,25 @@ DATA_SOURCES_COMMODITY = [
     ("Yahoo Direct", "yahoo"),
     ("yfinance", "yfinance"),
 ]
+
+
+def _strip_hk_leading_zeros(symbol):
+    """去掉港股代码的前导零，兼容 Yahoo Finance / yfinance
+
+    02513.HK -> 2513.HK
+    00100.HK -> 100.HK
+    1810.HK  -> 1810.HK (无变化)
+    IREN.US  -> IREN.US (非港股无变化)
+    """
+    if ".HK" not in symbol.upper():
+        return symbol
+    idx = symbol.upper().find(".HK")
+    code_part = symbol[:idx]
+    suffix = symbol[idx:]
+    stripped = code_part.lstrip("0")
+    if not stripped:
+        stripped = "0"
+    return stripped + suffix
 
 
 def _normalize_symbol(symbol, market):
