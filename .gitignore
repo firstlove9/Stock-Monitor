@@ -30,3 +30,9 @@ config.json
 
 # 上传的临时文件
 .uploads/
+
+# 豆包浏览器登录 Cookie
+.doubao_profile/
+
+# yfinance 缓存
+.yfinance_cache/

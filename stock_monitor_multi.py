@@ -35,6 +35,14 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import socket
 import warnings
+
+try:
+    import yfinance as yf
+    _YFINANCE_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.yfinance_cache')
+    os.makedirs(_YFINANCE_CACHE_DIR, exist_ok=True)
+    yf.set_tz_cache_location(_YFINANCE_CACHE_DIR)
+except Exception:
+    yf = None
 warnings.filterwarnings("ignore", message="Unverified HTTPS request")
 
 try:
@@ -46,6 +54,8 @@ except ImportError:
 # ======================== 路径配置 ========================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+DOUBAO_PROFILE_DIR = os.path.join(BASE_DIR, ".doubao_profile")
+os.makedirs(DOUBAO_PROFILE_DIR, exist_ok=True)
 # =========================================================
 
 # ==================== 多用户管理 ====================
@@ -267,69 +277,265 @@ _TZ_US_EASTERN = timezone(timedelta(hours=-4))   # EDT (东四区，夏令时)
 _TZ_HK = timezone(timedelta(hours=8))              # HKT (东八区)
 _TZ_CN = timezone(timedelta(hours=8))              # CST (东八区，与港股同)
 
-# ==================== 2026 年休市日历 ====================
-# 数据来源：NYSE/NASDAQ 官方、沪深北交易所公告、港交所公告
-# 每年年初需更新此日历
+# ==================== 节假日计算（算法化，自动适配年份至2050年） ====================
+# 美股节假日：基于美国联邦假日规则 + NYSE 惯例算法计算
+# A股/港股节假日：基于公历固定日期 + lunardate 农历转换算法计算
+# 超过 2050 年将发出警告（节假日计算规则可能发生变更）
 
-_US_HOLIDAYS_2026 = {
-    # 美股 2026 全天休市日
-    "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03",
-    "2026-05-25", "2026-06-19", "2026-07-03", "2026-09-07",
-    "2026-11-26", "2026-12-25",
-}
-_US_EARLY_CLOSE_2026 = {
-    # 美股 2026 提前收盘日（13:00 ET 收盘）
-    "2026-07-02", "2026-11-27", "2026-12-24",
-}
+_MAX_HOLIDAY_YEAR = 2050
 
-_CN_HOLIDAYS_2026 = {
-    # A股 2026 休市日（含周末连休）
-    # 元旦 1/1-1/3
-    "2026-01-01", "2026-01-02", "2026-01-03",
-    # 春节 2/15-2/23
-    "2026-02-15", "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20",
-    "2026-02-21", "2026-02-22", "2026-02-23",
-    # 清明节 4/4-4/6
-    "2026-04-04", "2026-04-05", "2026-04-06",
-    # 劳动节 5/1-5/5
-    "2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04", "2026-05-05",
-    # 端午节 6/19-6/21
-    "2026-06-19", "2026-06-20", "2026-06-21",
-    # 中秋节 9/25-9/27
-    "2026-09-25", "2026-09-26", "2026-09-27",
-    # 国庆节 10/1-10/7
-    "2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04", "2026-10-05",
-    "2026-10-06", "2026-10-07",
-}
+# 尝试导入农历日期转换库
+_HAS_LUNARDATE = False
+try:
+    import lunardate
+    _HAS_LUNARDATE = True
+except ImportError:
+    pass
 
-_HK_HOLIDAYS_2026 = {
-    # 港股 2026 休市日（含周末连休）
-    # 元旦 1/1
-    "2026-01-01",
-    # 农历新年 2/17-2/19（港股通 2/15-2/23 不服务，但港股本身休 2/17-2/19）
-    "2026-02-17", "2026-02-18", "2026-02-19",
-    # 耶稣受难节+复活节 4/3-4/7
-    "2026-04-03", "2026-04-04", "2026-04-06", "2026-04-07",
-    # 清明节 4/5（已在复活节假期中）
-    # 劳动节 5/1
-    "2026-05-01",
-    # 佛诞日 5/25
-    "2026-05-25",
-    # 端午节 6/19
-    "2026-06-19",
-    # 香港特区成立纪念日 7/1
-    "2026-07-01",
-    # 中秋节翌日 9/26（港股通 9/25-9/27 不服务）
-    "2026-09-26",
-    # 国庆节 10/1
-    "2026-10-01",
-    # 重阳节 10/19
-    "2026-10-19",
-    # 圣诞节 12/25
-    "2026-12-25",
-    # 圣诞节后第一个工作日 12/26
-    "2026-12-26",
-}
+
+def _check_holiday_year(year):
+    """检查年份是否在算法支持的范围内"""
+    if year > _MAX_HOLIDAY_YEAR:
+        print(f"  [WARNING] 节假日数据仅支持至 {_MAX_HOLIDAY_YEAR} 年，{year} 年后的休市判断可能不准确")
+        return False
+    return True
+
+
+def _get_nth_weekday(year, month, weekday, nth):
+    """获取某个月第 nth 个星期 weekday 的日期
+    weekday: 0=周一~6=周日, nth: 1-based
+    """
+    first_day = datetime(year, month, 1)
+    days_to_first = (weekday - first_day.weekday()) % 7
+    day = 1 + days_to_first + (nth - 1) * 7
+    return f"{year:04d}-{month:02d}-{day:02d}"
+
+
+def _get_last_weekday(year, month, weekday):
+    """获取某个月最后一个星期 weekday 的日期"""
+    if month == 12:
+        last_day = datetime(year, 12, 31)
+    else:
+        last_day = datetime(year, month + 1, 1) - timedelta(days=1)
+    days_back = (last_day.weekday() - weekday) % 7
+    day = last_day.day - days_back
+    return f"{year:04d}-{month:02d}-{day:02d}"
+
+
+def _calc_easter(year):
+    """计算复活节（Easter Sunday），Anonymous Gregorian 算法"""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return datetime(year, month, day)
+
+
+def _get_observed_us_holiday(date_str):
+    """美股假期补休：周六→周五补休，周日→周一补休"""
+    d = datetime.strptime(date_str, "%Y-%m-%d")
+    if d.weekday() == 5:
+        return (d - timedelta(days=1)).strftime("%Y-%m-%d")
+    elif d.weekday() == 6:
+        return (d + timedelta(days=1)).strftime("%Y-%m-%d")
+    return date_str
+
+
+def _lunar_to_solar(lunar_year, lunar_month, lunar_day):
+    """农历转公历，依赖 lunardate 库"""
+    if not _HAS_LUNARDATE:
+        raise RuntimeError("lunardate \u5e93\u672a\u5b89\u88c5")
+    l = lunardate.LunarDate(lunar_year, lunar_month, lunar_day)
+    d = l.toSolarDate()
+    return f"{d.year:04d}-{d.month:02d}-{d.day:02d}"
+
+
+# ==================== 美股节假日计算 ====================
+
+def _get_us_holidays(year):
+    """算法化计算美股全年休市日（含补休），支持 2023~{_MAX_HOLIDAY_YEAR}"""
+    if not _check_holiday_year(year):
+        return set()
+
+    holidays = set()
+
+    holidays.add(_get_observed_us_holiday(f"{year}-01-01"))           # 元旦
+    holidays.add(_get_nth_weekday(year, 1, 0, 3))                      # MLK日（1月第3周一）
+    holidays.add(_get_nth_weekday(year, 2, 0, 3))                      # 总统日（2月第3周一）
+
+    easter = _calc_easter(year)
+    holidays.add((easter - timedelta(days=2)).strftime("%Y-%m-%d"))   # 耶稣受难日
+
+    holidays.add(_get_last_weekday(year, 5, 0))                        # 阵亡将士纪念日（5月最后周一）
+    holidays.add(_get_observed_us_holiday(f"{year}-06-19"))           # 六月节（6/19，2021年起）
+    holidays.add(_get_observed_us_holiday(f"{year}-07-04"))           # 独立日（7/4）
+    holidays.add(_get_nth_weekday(year, 9, 0, 1))                      # 劳动节（9月第1周一）
+    holidays.add(_get_nth_weekday(year, 11, 3, 4))                     # 感恩节（11月第4周四）
+    holidays.add(_get_observed_us_holiday(f"{year}-12-25"))           # 圣诞节
+
+    return holidays
+
+
+def _get_us_early_close(year):
+    """算法化计算美股提前收盘日（13:00 ET），支持 2023~{_MAX_HOLIDAY_YEAR}"""
+    if not _check_holiday_year(year):
+        return set()
+
+    early_close = set()
+
+    # 黑色星期五（感恩节次日）
+    thanksgiving = _get_nth_weekday(year, 11, 3, 4)
+    if thanksgiving:
+        t = datetime.strptime(thanksgiving, "%Y-%m-%d") + timedelta(days=1)
+        early_close.add(t.strftime("%Y-%m-%d"))
+
+    # 圣诞前夜（仅工作日）
+    dec24 = datetime(year, 12, 24)
+    if dec24.weekday() < 5:
+        early_close.add(f"{year}-12-24")
+
+    return early_close
+
+
+# ==================== A股节假日计算 ====================
+
+def _get_cn_holidays(year):
+    """算法化计算A股全年休市日（农历+公历），支持 2023~{_MAX_HOLIDAY_YEAR}"""
+    if not _check_holiday_year(year):
+        return set()
+    if not _HAS_LUNARDATE:
+        print("  [WARNING] 未安装 lunardate 库，无法计算农历节假日，请执行: pip install lunardate")
+        return set()
+
+    holidays = set()
+
+    # 元旦：1/1~1/3
+    for d in range(1, 4):
+        holidays.add(f"{year}-01-{d:02d}")
+
+    # 春节：除夕~初六（除夕 = 正月初一 - 1天）
+    lny = _lunar_to_solar(year, 1, 1)
+    lny_dt = datetime.strptime(lny, "%Y-%m-%d")
+    for i in range(-1, 7):
+        holidays.add((lny_dt + timedelta(days=i)).strftime("%Y-%m-%d"))
+
+    # 清明节：4/4~4/6
+    for d in range(4, 7):
+        holidays.add(f"{year}-04-{d:02d}")
+
+    # 劳动节：5/1~5/5
+    for d in range(1, 6):
+        holidays.add(f"{year}-05-{d:02d}")
+
+    # 端午节：农历五月初五 ± 1天
+    try:
+        dbw = _lunar_to_solar(year, 5, 5)
+        dbw_dt = datetime.strptime(dbw, "%Y-%m-%d")
+        for i in range(-1, 2):
+            holidays.add((dbw_dt + timedelta(days=i)).strftime("%Y-%m-%d"))
+    except Exception:
+        pass
+
+    # 中秋节：农历八月十五 ± 1天
+    try:
+        maf = _lunar_to_solar(year, 8, 15)
+        maf_dt = datetime.strptime(maf, "%Y-%m-%d")
+        for i in range(-1, 2):
+            holidays.add((maf_dt + timedelta(days=i)).strftime("%Y-%m-%d"))
+    except Exception:
+        pass
+
+    # 国庆节：10/1~10/7
+    for d in range(1, 8):
+        holidays.add(f"{year}-10-{d:02d}")
+
+    return holidays
+
+
+# ==================== 港股节假日计算 ====================
+
+def _get_hk_holidays(year):
+    """算法化计算港股全年休市日（农历+公历），支持 2023~{_MAX_HOLIDAY_YEAR}"""
+    if not _check_holiday_year(year):
+        return set()
+    if not _HAS_LUNARDATE:
+        print("  [WARNING] 未安装 lunardate 库，无法计算农历节假日，请执行: pip install lunardate")
+        return set()
+
+    holidays = set()
+
+    holidays.add(f"{year}-01-01")  # 元旦
+
+    # 农历新年：正月初一~初三
+    for d in range(1, 4):
+        try:
+            holidays.add(_lunar_to_solar(year, 1, d))
+        except Exception:
+            pass
+
+    # 耶稣受难日 + 翌日 + 复活节星期一
+    easter = _calc_easter(year)
+    good_friday = easter - timedelta(days=2)
+    holidays.add(good_friday.strftime("%Y-%m-%d"))
+    holidays.add((good_friday + timedelta(days=1)).strftime("%Y-%m-%d"))
+    holidays.add((easter + timedelta(days=1)).strftime("%Y-%m-%d"))
+
+    # 清明节（4/5），若与复活节重叠则跳过
+    qm = datetime(year, 4, 5)
+    qm_str = qm.strftime("%Y-%m-%d")
+    easter_range = {(easter + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(-3, 2)}
+    if qm_str not in easter_range:
+        if qm.weekday() < 5:
+            holidays.add(qm_str)
+        elif qm.weekday() == 5:
+            holidays.add((qm - timedelta(days=1)).strftime("%Y-%m-%d"))
+        else:
+            holidays.add((qm + timedelta(days=1)).strftime("%Y-%m-%d"))
+
+    holidays.add(f"{year}-05-01")  # 劳动节
+
+    # 佛诞日（农历四月初八）
+    try:
+        holidays.add(_lunar_to_solar(year, 4, 8))
+    except Exception:
+        pass
+
+    # 端午节（农历五月初五）
+    try:
+        holidays.add(_lunar_to_solar(year, 5, 5))
+    except Exception:
+        pass
+
+    holidays.add(f"{year}-07-01")  # 香港特区成立纪念日
+
+    # 中秋节翌日（农历八月十六）
+    try:
+        holidays.add(_lunar_to_solar(year, 8, 16))
+    except Exception:
+        pass
+
+    holidays.add(f"{year}-10-01")  # 国庆节
+
+    # 重阳节（农历九月初九）
+    try:
+        holidays.add(_lunar_to_solar(year, 9, 9))
+    except Exception:
+        pass
+
+    holidays.add(f"{year}-12-25")  # 圣诞节
+    holidays.add(f"{year}-12-26")  # 节礼日
+
+    return holidays
 
 
 def _is_market_open(market, force_monitor_until=""):
@@ -359,7 +565,7 @@ def _is_market_open(market, force_monitor_until=""):
         now_et = now_utc.astimezone(timezone(et_offset))
         # 节假日休市
         date_str = now_et.strftime("%Y-%m-%d")
-        if date_str in _US_HOLIDAYS_2026:
+        if date_str in _get_us_holidays(now_et.year):
             return False
         h = now_et.hour
         m = now_et.minute
@@ -372,7 +578,7 @@ def _is_market_open(market, force_monitor_until=""):
         #    即：周日晚上20:00 ~ 周五凌晨4:00 连续交易
         # 提前收盘日 13:00(780) 收盘
 
-        if date_str in _US_EARLY_CLOSE_2026:
+        if date_str in _get_us_early_close(now_et.year):
             # 提前收盘日只有常规时段
             return 240 <= t <= 780
 
@@ -399,7 +605,7 @@ def _is_market_open(market, force_monitor_until=""):
             return False
         # 节假日休市
         date_str = now_hk.strftime("%Y-%m-%d")
-        if date_str in _HK_HOLIDAYS_2026:
+        if date_str in _get_hk_holidays(now_hk.year):
             return False
         h = now_hk.hour
         m = now_hk.minute
@@ -414,7 +620,7 @@ def _is_market_open(market, force_monitor_until=""):
             return False
         # 节假日休市
         date_str = now_cn.strftime("%Y-%m-%d")
-        if date_str in _CN_HOLIDAYS_2026:
+        if date_str in _get_cn_holidays(now_cn.year):
             return False
         h = now_cn.hour
         m = now_cn.minute
@@ -740,12 +946,12 @@ def fetch_yfinance(symbol):
 
     prepost=True 会返回 extended hours 数据（盘前 4:00-9:30 + 盘后 16:00-20:00 ET）
     yfinance 通过环境变量 HTTP_PROXY/HTTPS_PROXY 使用代理，不需要显式传递
-    
+
     代码格式：直接使用 symbol，不做额外转换（美股已由 _normalize_symbol 去掉 .US）
     """
+    if yf is None:
+        return None, "yfinance 未安装 (pip3 install yfinance)"
     try:
-        import yfinance as yf
-        # yfinance 自动读取 os.environ 中的 HTTP_PROXY/HTTPS_PROXY
         ticker = yf.Ticker(symbol)
         # 优先用 1 分钟 K 线（包含盘前盘后）
         hist = ticker.history(period="1d", interval="1m", prepost=True)
@@ -754,7 +960,6 @@ def fetch_yfinance(symbol):
             if price and price > 0:
                 # 获取数据时间
                 last_time = hist.index[-1]
-                from datetime import datetime, timezone, timedelta
                 now = datetime.now(timezone.utc)
                 # 判断数据新鲜度
                 if hasattr(last_time, 'tzinfo') and last_time.tzinfo:
@@ -765,13 +970,10 @@ def fetch_yfinance(symbol):
                 if diff_hours > 4:
                     return round(float(price), 4), f"yfinance(收盘价 {last_time.strftime('%m-%d %H:%M')})"
                 return round(float(price), 4), "yfinance"
-    except ImportError:
-        return None, "yfinance 未安装 (pip3 install yfinance)"
     except Exception as e:
         return None, f"yfinance history失败: {e}"
     # 备用：用 info 获取
     try:
-        import yfinance as yf
         info = yf.Ticker(symbol).info
         for key in ["currentPrice", "regularMarketPrice", "previousClose"]:
             price = info.get(key)
@@ -1070,10 +1272,8 @@ def fetch_stock_name(symbol, market, finnhub_api_key=""):
     if sina_name:
         return sina_name
     # 2. 港股：用yfinance获取中文名
-    if market == "HK":
+    if market == "HK" and yf is not None:
         try:
-            import yfinance as yf
-            # yfinance 自动读取 os.environ 中的 HTTP_PROXY/HTTPS_PROXY
             info = yf.Ticker(symbol).info
             name = info.get("shortName") or info.get("longName") or info.get("symbol", "")
             if name and re.search(r'[\u4e00-\u9fff]', name):
@@ -1367,19 +1567,18 @@ def predict_stock_trend(symbol, name, market, price, price_lower, price_upper):
 
     driver = None
     try:
-        # 配置 Chrome
         chrome_options = Options()
         chrome_options.add_argument("--headless=new")
         chrome_options.add_argument("--no-sandbox")
         chrome_options.add_argument("--disable-dev-shm-usage")
         chrome_options.add_argument("--disable-gpu")
         chrome_options.add_argument("--window-size=1920,1080")
+        chrome_options.add_argument(f"--user-data-dir={DOUBAO_PROFILE_DIR}")
         chrome_options.add_argument(
-            "user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         )
 
-        # 访问豆包不需要代理，临时清除
         old_env = {}
         for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
             if k in os.environ:
@@ -1387,16 +1586,32 @@ def predict_stock_trend(symbol, name, market, price, price_lower, price_upper):
 
         driver = webdriver.Chrome(options=chrome_options)
 
-        # 1. 打开豆包
         print(f"  🤖 正在连接豆包分析 {name}...")
         driver.get("https://www.doubao.com/chat/")
-        time.sleep(3)
+        time.sleep(4)
 
-        # 记录发送前的页面文本长度
-        before_text = driver.find_element(By.TAG_NAME, "body").text
+        body_text = driver.find_element(By.TAG_NAME, "body").text
+
+        login_indicators = ["登录", "登 录", "扫码登录", "手机号登录", "注册账号"]
+        login_detected = False
+        login_count = sum(1 for ind in login_indicators if ind in body_text)
+        if login_count >= 2:
+            login_detected = True
+        if "请输入手机号" in body_text or "验证码登录" in body_text:
+            login_detected = True
+        if "下载电脑版" in body_text and "登录" in body_text and len(body_text) < 800:
+            login_detected = True
+
+        if login_detected:
+            print(f"  ⚠️ 豆包未登录！请先用非 headless 模式登录一次。")
+            print(f"  ⚠️ 运行以下命令手动登录：")
+            print(f"  ⚠️   python {os.path.abspath(__file__)} --doubao-login")
+            print(f"  ⚠️ 登录成功后 Cookie 会保存在 {DOUBAO_PROFILE_DIR}，后续自动复用")
+            return False, "豆包未登录，请先运行 `python stock_monitor_multi.py --doubao-login` 手动登录一次"
+
+        before_text = body_text
         before_len = len(before_text)
 
-        # 2. 找到输入框
         input_el = None
         for selector in [
             "div[contenteditable='true']",
@@ -1415,18 +1630,16 @@ def predict_stock_trend(symbol, name, market, price, price_lower, price_upper):
                 continue
 
         if not input_el:
-            return False, "无法找到豆包输入框"
+            return False, "无法找到豆包输入框，豆包可能未登录或页面加载异常"
 
         input_el.click()
         time.sleep(0.5)
         input_el.send_keys(prompt)
         time.sleep(1)
 
-        # 3. 发送（优先按 Enter，最可靠）
         try:
             input_el.send_keys(Keys.ENTER)
         except Exception:
-            # 备用：找发送按钮
             for selector in [
                 "button[class*='send']",
                 "div[role='button'][class*='icon']",
@@ -1440,29 +1653,24 @@ def predict_stock_trend(symbol, name, market, price, price_lower, price_upper):
                 except Exception:
                     continue
 
-        # 4. 处理页面跳转（豆包可能在新标签页打开，也可能直接跳转）
         time.sleep(3)
         try:
             all_windows = driver.window_handles
             if len(all_windows) > 1:
-                # 切换到最新打开的标签页
                 for w in reversed(all_windows):
                     driver.switch_to.window(w)
                     break
         except Exception:
             pass
 
-        # 5. 等待 AI 回复（关键！必须等到回复真正生成）
         print(f"  🤖 等待豆包回复（可能需要10-30秒）...")
         found_reply = False
-        for attempt in range(60):  # 最多等 300 秒（5分钟）
+        for attempt in range(60):
             time.sleep(5)
             try:
                 current_text = driver.find_element(By.TAG_NAME, "body").text
                 current_len = len(current_text)
 
-                # 检测页面文本是否比发送前显著增加（说明 AI 回复了）
-                # 并且页面中出现了豆包自动生成的建议问题（说明回复已完成）
                 has_suggestions = any(kw in current_text for kw in [
                     "如何判断", "有哪些方法", "如何结合",
                     "如何设置", "什么是", "为什么",
@@ -1473,10 +1681,8 @@ def predict_stock_trend(symbol, name, market, price, price_lower, price_upper):
                     print(f"  🤖 检测到豆包回复完成（第{attempt*5}秒）")
                     break
 
-                # 备用检测：页面标题变了（豆包会自动给对话命名）
                 title = driver.title
                 if "豆包" in title and title != "豆包 - 字节跳动旗下 AI 智能助手":
-                    # 标题已变化，再等几秒确保回复完成
                     time.sleep(5)
                     found_reply = True
                     print(f"  🤖 检测到对话标题变化，回复可能完成")
@@ -1488,26 +1694,24 @@ def predict_stock_trend(symbol, name, market, price, price_lower, price_upper):
         if not found_reply:
             print(f"  ⚠️ 未检测到回复完成标志，尝试提取现有内容...")
 
-        # 额外等待确保内容完全渲染
         time.sleep(3)
 
-        # 6. 提取回复内容
         raw_text = driver.find_element(By.TAG_NAME, "body").text
 
-        # 策略：豆包回复通常在用户消息之后，以【】或特定格式开头
-        # 找到 prompt 后的内容，然后提取到"建议问题"之前
+        login_indicators_2 = ["登录", "下载电脑版", "注册账号", "验证码登录"]
+        if sum(1 for ind in login_indicators_2 if ind in raw_text) >= 2 and len(raw_text) < 1000:
+            print(f"  ⚠️ 回复过程中页面跳转到登录页，豆包会话可能已过期")
+            return False, "豆包登录已过期，请重新运行 `python stock_monitor_multi.py --doubao-login` 登录"
+
         idx = raw_text.find(prompt)
         if idx >= 0:
             after = raw_text[idx + len(prompt):]
         else:
-            # 尝试用更短的标记
             short_marker = f"分析{name}"
             idx = raw_text.find(short_marker)
             if idx >= 0:
                 after = raw_text[idx:]
-                # 跳过 prompt 本身
                 lines = after.split("\n")
-                # 找到第一个以【开头或包含实质内容的行
                 for i, line in enumerate(lines):
                     if line.strip().startswith("【") or (len(line.strip()) > 15 and "股票" not in line and "当前价格" not in line):
                         after = "\n".join(lines[i:])
@@ -1515,7 +1719,6 @@ def predict_stock_trend(symbol, name, market, price, price_lower, price_upper):
             else:
                 after = raw_text
 
-        # 找到建议问题之前的内容（那是AI回复的结束）
         end_markers = [
             "智谱(2513.HK)的股价在未来1-2周内可能会受到哪些因素的影响？",
             "如何降低投资智谱",
@@ -1537,7 +1740,6 @@ def predict_stock_trend(symbol, name, market, price, price_lower, price_upper):
                 after = after[:idx]
                 break
 
-        # 过滤UI元素和无关内容
         skip_patterns = [
             "下载豆包", "AI 创作", "发消息", "快速", "PPT 生成",
             "图像生成", "帮我写作", "翻译", "编程", "更多",
@@ -1545,7 +1747,9 @@ def predict_stock_trend(symbol, name, market, price, price_lower, price_upper):
             "仔细甄别", "谨慎投资", "体验更强大",
             "豆包 - 字节跳动", "字节跳动旗下", "新对话", "发消息...",
             "分析股票", "当前价格", "请按以下格式", "只输出这5部分内容",
-            "→",  # 箭头按钮
+            "→",
+            "登录", "下载电脑版", "扫码登录", "手机号登录",
+            "关于豆包", "历史对话", "注册账号",
         ]
 
         clean_lines = []
@@ -1553,14 +1757,11 @@ def predict_stock_trend(symbol, name, market, price, price_lower, price_upper):
             line = line.strip()
             if not line:
                 continue
-            # 跳过UI元素
             if any(p in line for p in skip_patterns):
                 continue
-            # 跳过建议问题（以问号结尾且包含特定关键词）
             if line.endswith("？") or line.endswith("?"):
                 if any(kw in line for kw in ["影响", "风险", "策略", "上涨", "下跌", "变化"]):
                     continue
-            # 跳过太短的行
             if len(line) < 5:
                 continue
             clean_lines.append(line)
@@ -1571,7 +1772,6 @@ def predict_stock_trend(symbol, name, market, price, price_lower, price_upper):
             print(f"  🤖 豆包分析完成，提取到 {len(prediction)} 字符")
             return True, prediction
         else:
-            # 最后的备用方案：打印原始文本帮助调试
             print(f"  ⚠️ 提取内容为空，原始文本长度={len(raw_text)}")
             print(f"  ⚠️ prompt后内容前200字: {after[:200]}")
             return False, "未能获取到有效预测内容，豆包可能未回复或回复被过滤"
@@ -1942,10 +2142,22 @@ class StockMonitor:
         market = stock_cfg.get("market", "US")
         force_until = self.config.get("force_monitor_until", "")
         is_open = _is_market_open(market, force_until)
-        if not is_open and symbol in self.stock_status:
-            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            print(f"  [{now_str}] ⏸️ {symbol} ({market}) 未开盘，跳过")
-            return
+
+        if not is_open:
+            cached = self.stock_status.get(symbol)
+            if cached:
+                last_time = cached.get("time", "")
+                fresh = False
+                if last_time:
+                    try:
+                        last_dt = datetime.strptime(last_time, "%Y-%m-%d %H:%M:%S")
+                        fresh = (datetime.now() - last_dt).total_seconds() < 21600
+                    except Exception:
+                        pass
+                if fresh:
+                    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    print(f"  [{now_str}] ⏸️ {symbol} ({market}) 未开盘，缓存有效，跳过")
+                    return
 
         price, source = get_price(symbol, self.config.get("finnhub_api_key", ""), stock_cfg.get("market", "US"), self.config)
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1962,6 +2174,11 @@ class StockMonitor:
             "name": stock_cfg.get("name", symbol),
             "market": stock_cfg.get("market", "US"),
         }
+
+        # 非交易时段只更新缓存，不触发警报
+        if not is_open:
+            print(f"  [{now}] {symbol}: ${price}  |  非交易时段，仅更新缓存  |  来源: {source}")
+            return
 
         # 检查警报
         alerts = []
@@ -2416,17 +2633,12 @@ class WebHandler(BaseHTTPRequestHandler):
         if has_error:
             return
         monitor = self._get_or_create_monitor(username)
-        # 如果已有价格数据，直接返回
-        if monitor.stock_status:
-            status = monitor.stock_status.copy()
-            self._respond_json(200, {"stocks": status, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "refreshing": False})
-            return
-        # 没有价格数据，启动后台刷新线程，立即返回
-        setup_proxy(monitor.config)
+        # 始终在后台刷新价格（即使有缓存，也确保数据新鲜）
         def bg_refresh():
             monitor.run_once()
         threading.Thread(target=bg_refresh, daemon=True).start()
-        self._respond_json(200, {"stocks": {}, "time": "", "refreshing": True})
+        status = monitor.stock_status.copy()
+        self._respond_json(200, {"stocks": status, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "refreshing": True})
 
     def _api_config(self):
         """返回当前配置"""
@@ -2443,7 +2655,7 @@ class WebHandler(BaseHTTPRequestHandler):
             "stocks": stocks,
             "interval_minutes": interval,
             "us_data_sources": config.get("us_data_sources", ["eastmoney_us", "finnhub", "yahoo", "yfinance"]),
-            "hk_data_sources": config.get("hk_data_sources", ["tencent", "eastmoney_hk", "yfinance", "yahoo", "sina"]),
+            "hk_data_sources": config.get("hk_data_sources", ["yfinance", "tencent", "eastmoney_hk", "yahoo", "sina"]),
             "cn_data_sources": config.get("cn_data_sources", ["sina", "yahoo", "yfinance"]),
             "crypto_data_sources": config.get("crypto_data_sources", ["gateio", "okx", "htx", "binance", "coingecko", "yfinance"]),
             "commodity_data_sources": config.get("commodity_data_sources", ["okx_commodity", "yahoo", "yfinance"]),
@@ -2481,7 +2693,7 @@ class WebHandler(BaseHTTPRequestHandler):
             # 支持修改数据源优先级（所有市场）
             _VALID_SOURCES = {
                 "us_data_sources": ("finnhub", "yahoo", "yfinance", "eastmoney_us"),
-                "hk_data_sources": ("tencent", "yfinance", "yahoo", "sina", "eastmoney_hk"),
+                "hk_data_sources": ("yfinance", "tencent", "yahoo", "sina", "eastmoney_hk"),
                 "cn_data_sources": ("sina", "yahoo", "yfinance"),
                 "crypto_data_sources": ("gateio", "okx", "htx", "binance", "coingecko", "yfinance"),
                 "commodity_data_sources": ("okx_commodity", "yahoo", "yfinance"),
@@ -2660,13 +2872,23 @@ class WebHandler(BaseHTTPRequestHandler):
 
             full_html = "\n".join(html_parts)
 
-            # 发送飞书
+            feishu_sent = False
             if feishu_app_id and feishu_app_secret:
-                send_notification(config, f"🤖 AI走势预测汇总 - {date_str}", full_html)
-                self._respond_json(200, {"message": f"AI预测汇总已生成并发送飞书（{len(results)}只股票）"})
-            else:
-                self._respond_json(500, {"error": "请先配置飞书 App ID 和 App Secret"})
+                try:
+                    send_notification(config, f"🤖 AI走势预测汇总 - {date_str}", full_html)
+                    feishu_sent = True
+                except Exception as e:
+                    print(f"  📱 飞书推送异常: {e}")
 
+            success_count = sum(1 for r in results if not r["prediction"].startswith("分析失败"))
+            msg = f"AI预测汇总已生成（{success_count}/{len(results)}只成功）"
+            if not feishu_app_id or not feishu_app_secret:
+                msg += "，飞书未配置，请先在设置中填写飞书 App ID 和 App Secret"
+            elif not feishu_sent:
+                msg += "，飞书推送失败"
+            else:
+                msg += "，已发送飞书"
+            self._respond_json(200, {"message": msg, "results": results})
         except Exception as e:
             self._respond_json(500, {"error": str(e)})
 
@@ -2699,10 +2921,13 @@ class WebHandler(BaseHTTPRequestHandler):
         price = monitor.stock_status.get(symbol, {}).get("price", 0)
         price_lower = stock_cfg.get("price_lower", 0)
         price_upper = stock_cfg.get("price_upper", 0)
+        # 若价格为 0（新启动/非交易时段无缓存），立即强制刷新一次
+        if price <= 0:
+            monitor.run_once()
+            price = monitor.stock_status.get(symbol, {}).get("price", 0)
         # 调用豆包预测
         success, text = predict_stock_trend(symbol, name, market, price, price_lower, price_upper)
         if success:
-            # 推送到飞书
             try:
                 config = monitor.config
                 feishu_app_id = config.get("feishu_app_id", "")
@@ -2716,8 +2941,10 @@ class WebHandler(BaseHTTPRequestHandler):
                     <p style="white-space:pre-wrap">{text}</p>
                     """
                     send_notification(config, f"🤖 {name} AI走势预测", html)
-            except Exception:
-                pass
+                else:
+                    print(f"  📱 飞书未配置，跳过推送（请在设置中填写飞书 App ID 和 App Secret）")
+            except Exception as e:
+                print(f"  📱 飞书推送异常: {e}")
             self._respond_json(200, {"prediction": text, "symbol": symbol, "name": name})
         else:
             self._respond_json(500, {"error": text})
@@ -3166,6 +3393,8 @@ async function load() {
         }, 3000);
       } else {
         render(config.stocks, status.stocks);
+        // 有缓存但可能在后台刷新（确保数据新鲜）
+        fetch('/api/refresh').catch(e => console.error('刷新请求失败:', e));
       }
     }
   } catch(e) {
@@ -3864,7 +4093,66 @@ def get_local_ip():
         return "127.0.0.1"
 
 
+def doubao_login():
+    """打开非 headless 的 Chrome 浏览器供用户手动登录豆包，登录后 Cookie 保存到 DOUBAO_PROFILE_DIR"""
+    try:
+        from selenium import webdriver
+        from selenium.webdriver.chrome.options import Options
+    except ImportError:
+        print("  ❌ 请先安装 selenium: pip3 install selenium")
+        return
+
+    print()
+    print("=" * 55)
+    print("  🤖 豆包登录工具")
+    print("=" * 55)
+    print()
+    print(f"  📁 Cookie 保存目录: {DOUBAO_PROFILE_DIR}")
+    print(f"  🌐 即将打开豆包网页，请在浏览器中手动登录")
+    print(f"  ⚠️  登录成功后请关闭浏览器窗口，Cookie 会自动保存")
+    print()
+
+    chrome_options = Options()
+    chrome_options.add_argument(f"--user-data-dir={DOUBAO_PROFILE_DIR}")
+    chrome_options.add_argument("--no-sandbox")
+    chrome_options.add_argument("--window-size=1280,900")
+
+    old_env = {}
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        if k in os.environ:
+            old_env[k] = os.environ.pop(k)
+
+    driver = None
+    try:
+        driver = webdriver.Chrome(options=chrome_options)
+        driver.get("https://www.doubao.com/chat/")
+        print("  ⏳ 等待浏览器关闭...")
+        while True:
+            try:
+                _ = driver.current_url
+                time.sleep(2)
+            except Exception:
+                break
+        print("  ✅ 浏览器已关闭，Cookie 已保存到 " + DOUBAO_PROFILE_DIR)
+        print("  ✅ 下次 AI 预测将自动使用此登录状态")
+    except Exception as e:
+        print(f"  ❌ 启动浏览器失败: {e}")
+        print(f"  💡 请确保已安装 Chrome 浏览器和对应版本的 ChromeDriver")
+    finally:
+        if driver:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+        for k, v in old_env.items():
+            os.environ[k] = v
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--doubao-login":
+        doubao_login()
+        return
+
     print("=" * 55)
     print("  📊 Stock Monitor 多股票监控 v4 (多用户版)")
     print("=" * 55)
