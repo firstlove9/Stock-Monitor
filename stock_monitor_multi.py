@@ -106,7 +106,7 @@ class UserManager:
     
     def _create_default_config(self, username):
         config_file = self._get_user_file(username)
-        default_proxy = "" if username == "admin" else "http://192.168.31.12:16780"
+        default_proxy = "http://192.168.31.12:16780"
         default_config = {
             "interval_minutes": 15, "finnhub_api_key": "", "feishu_app_id": "", "feishu_app_secret": "",
             "dingtalk_webhook": "", "dingtalk_secret": "", "push_channels": ["feishu"],
@@ -1574,15 +1574,11 @@ def predict_stock_trend(symbol, name, market, price, price_lower, price_upper):
         chrome_options.add_argument("--disable-gpu")
         chrome_options.add_argument("--window-size=1920,1080")
         chrome_options.add_argument(f"--user-data-dir={DOUBAO_PROFILE_DIR}")
+        chrome_options.add_argument("--proxy-server=direct://")
         chrome_options.add_argument(
             "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         )
-
-        old_env = {}
-        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-            if k in os.environ:
-                old_env[k] = os.environ.pop(k)
 
         driver = webdriver.Chrome(options=chrome_options)
 
@@ -1784,8 +1780,6 @@ def predict_stock_trend(symbol, name, market, price, price_lower, price_upper):
                 driver.quit()
             except Exception:
                 pass
-        for k, v in old_env.items():
-            os.environ[k] = v
 
 
 # ==================== 通知层 ====================
@@ -4116,11 +4110,7 @@ def doubao_login():
     chrome_options.add_argument(f"--user-data-dir={DOUBAO_PROFILE_DIR}")
     chrome_options.add_argument("--no-sandbox")
     chrome_options.add_argument("--window-size=1280,900")
-
-    old_env = {}
-    for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-        if k in os.environ:
-            old_env[k] = os.environ.pop(k)
+    chrome_options.add_argument("--proxy-server=direct://")
 
     driver = None
     try:
@@ -4144,8 +4134,6 @@ def doubao_login():
                 driver.quit()
             except Exception:
                 pass
-        for k, v in old_env.items():
-            os.environ[k] = v
 
 
 def main():
