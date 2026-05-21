@@ -51,20 +51,11 @@ except ImportError:
     print("❌ 缺少 requests，请运行：pip install requests")
     sys.exit(1)
 
+from ai_predict import qianfan_predict_stock, qianfan_generate_briefing
+
 # ======================== 路径配置 ========================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
-DOUBAO_PROFILE_DIR = os.path.join(BASE_DIR, ".doubao_profile")
-os.makedirs(DOUBAO_PROFILE_DIR, exist_ok=True)
-
-def _get_doubao_profile_dir(username=None):
-    if username:
-        user_hash = hashlib.sha256(username.encode()).hexdigest()[:8]
-        pdir = os.path.join(DOUBAO_PROFILE_DIR, f"user_{user_hash}")
-    else:
-        pdir = DOUBAO_PROFILE_DIR
-    os.makedirs(pdir, exist_ok=True)
-    return pdir
 
 # 异步预测任务存储
 _predict_tasks = {}
@@ -1438,7 +1429,8 @@ def _strip_hk_leading_zeros(symbol):
     """去掉港股代码的前导零，兼容 Yahoo Finance / yfinance
 
     02513.HK -> 2513.HK
-    00100.HK -> 100.HK
+    00100.HK -> 0100.HK (至少保留4位，避免与100.HK冲突)
+    00700.HK -> 0700.HK
     1810.HK  -> 1810.HK (无变化)
     IREN.US  -> IREN.US (非港股无变化)
     """
@@ -1450,6 +1442,9 @@ def _strip_hk_leading_zeros(symbol):
     stripped = code_part.lstrip("0")
     if not stripped:
         stripped = "0"
+    # 港股代码至少保留4位，避免00100.HK→100.HK映射到错误股票
+    if len(stripped) < 4 and len(code_part) >= 4:
+        stripped = stripped.zfill(4)
     return stripped + suffix
 
 
@@ -1576,10 +1571,10 @@ def get_price(symbol, finnhub_key, market="US", config=None, quick=False):
     return None, None
 
 
-# ==================== AI 走势预测（豆包） ====================
+# ==================== AI 走势预测 ====================
 
 def predict_stock_trend(symbol, name, market, price, price_lower, price_upper, username=None):
-    """通过 Selenium 自动访问豆包，获取股票走势预测
+    """通过AI分析获取股票走势预测
 
     Args:
         symbol: 股票代码
@@ -1588,333 +1583,13 @@ def predict_stock_trend(symbol, name, market, price, price_lower, price_upper, u
         price: 当前价格
         price_lower: 监控下限
         price_upper: 监控上限
-        username: 用户名（用于独立浏览器profile）
+        username: 用户名（保留参数，兼容接口）
 
     Returns:
         (success: bool, prediction_text: str)
     """
-    _PREDICT_TIMEOUT = 180
-    try:
-        from selenium import webdriver
-        from selenium.webdriver.common.by import By
-        from selenium.webdriver.common.keys import Keys
-        from selenium.webdriver.chrome.options import Options
-        from selenium.webdriver.support.ui import WebDriverWait
-        from selenium.webdriver.support import expected_conditions as EC
-        from selenium.common.exceptions import TimeoutException, StaleElementReferenceException, WebDriverException
-    except ImportError:
-        return False, "请安装 selenium: pip3 install selenium"
-
-    prompt = (
-        f"请对{name}({symbol})股票进行深度分析，当前价格{price}。"
-        f"\n\n【新闻分析】（近一周，重点过去48小时）"
-        f"请搜索并列出3-5条影响该股的重大新闻，每条包含："
-        f"1. 新闻标题（用[标题](URL)格式提供可点击链接）"
-        f"2. 新闻摘要（2-3句话）"
-        f"3. 对股价的具体影响分析"
-        f"\n\n【未来事件影响】"
-        f"请分析以下类型事件对该股的潜在影响："
-        f"- 即将召开的重大国际会议（如美联储议息、G20等）"
-        f"- 该公司即将发布的重要公告（财报、产品发布等）"
-        f"- 中美经贸关系动态"
-        f"- 行业重大政策变化"
-        f"- 宏观经济数据发布"
-        f"每项需说明：事件时间、预期内容、对股价的可能影响方向"
-        f"\n\n【走势判断】看涨/看跌/震荡，并说明核心理由"
-        f"\n\n【目标价位】未来1-2周目标价区间"
-        f"\n\n【支撑阻力】关键支撑位和阻力位及突破意义"
-        f"\n\n【风险提示】主要风险因素及应对建议"
-        f"\n\n要求："
-        f"- 新闻必须有真实可点击链接"
-        f"- 分析要深入具体，不要泛泛而谈"
-        f"- 字数不限，尽可能详细"
-        f"- 不要输出免责声明"
-    )
-
-    start_time = time.time()
-    profile_dir = _get_doubao_profile_dir(username)
-
-    driver = None
-    try:
-        chrome_options = Options()
-        chrome_options.add_argument("--headless=new")
-        chrome_options.add_argument("--no-sandbox")
-        chrome_options.add_argument("--disable-dev-shm-usage")
-        chrome_options.add_argument("--disable-gpu")
-        chrome_options.add_argument("--window-size=1920,1080")
-        chrome_options.add_argument(f"--user-data-dir={profile_dir}")
-        chrome_options.add_argument("--proxy-server=direct://")
-        chrome_options.add_argument(
-            "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        )
-        chrome_options.page_load_strategy = 'eager'
-
-        driver = webdriver.Chrome(options=chrome_options)
-        driver.set_page_load_timeout(30)
-        driver.set_script_timeout(30)
-
-        print(f"  🤖 正在连接豆包分析 {name}...")
-        try:
-            driver.get("https://www.doubao.com/chat/")
-        except TimeoutException:
-            print(f"  ⚠️ 豆包页面加载超时，尝试继续...")
-
-        body_text = None
-        for retry in range(3):
-            try:
-                wait = WebDriverWait(driver, 10)
-                body_el = wait.until(EC.presence_of_element_located((By.TAG_NAME, "body")))
-                body_text = body_el.text
-                if body_text:
-                    break
-            except Exception:
-                time.sleep(2)
-
-        if not body_text:
-            return False, "豆包页面未能加载，请检查网络"
-
-        login_indicators = ["登录", "登 录", "扫码登录", "手机号登录", "注册账号"]
-        login_detected = False
-        login_count = sum(1 for ind in login_indicators if ind in body_text)
-        if login_count >= 2:
-            login_detected = True
-        if "请输入手机号" in body_text or "验证码登录" in body_text:
-            login_detected = True
-        if "下载电脑版" in body_text and "登录" in body_text and len(body_text) < 800:
-            login_detected = True
-
-        if login_detected:
-            print(f"  ⚠️ 豆包未登录！请先用非 headless 模式登录一次。")
-            print(f"  ⚠️ 运行以下命令手动登录：")
-            print(f"  ⚠️   python {os.path.abspath(__file__)} --doubao-login")
-            print(f"  ⚠️ 登录成功后 Cookie 会保存在 {profile_dir}，后续自动复用")
-            return False, "豆包未登录，请先运行 `python stock_monitor_multi.py --doubao-login` 手动登录一次"
-
-        before_text = body_text
-        before_len = len(before_text)
-
-        if time.time() - start_time > _PREDICT_TIMEOUT:
-            return False, "预测超时（准备阶段过长）"
-
-        input_el = None
-        for selector in [
-            "div[contenteditable='true']",
-            "textarea",
-            "div[class*='input'] div[contenteditable='true']",
-            "div[class*='chat-input'] div[contenteditable='true']",
-            "div[data-testid*='input']",
-            "[placeholder*='发消息']",
-        ]:
-            for retry in range(2):
-                try:
-                    els = driver.find_elements(By.CSS_SELECTOR, selector)
-                    for el in els:
-                        try:
-                            if el.is_displayed():
-                                input_el = el
-                                break
-                        except StaleElementReferenceException:
-                            continue
-                    if input_el:
-                        break
-                except Exception:
-                    time.sleep(1)
-            if input_el:
-                break
-
-        if not input_el:
-            return False, "无法找到豆包输入框，豆包可能未登录或页面加载异常"
-
-        for retry in range(3):
-            try:
-                input_el.click()
-                time.sleep(0.3)
-                input_el.clear()
-                input_el.send_keys(prompt)
-                time.sleep(0.5)
-                break
-            except StaleElementReferenceException:
-                input_el = driver.find_element(By.CSS_SELECTOR, "div[contenteditable='true']")
-                continue
-            except Exception:
-                break
-
-        sent = False
-        for retry in range(3):
-            try:
-                input_el.send_keys(Keys.ENTER)
-                sent = True
-                break
-            except Exception:
-                time.sleep(0.5)
-        if not sent:
-            for selector in [
-                "button[class*='send']",
-                "div[role='button'][class*='icon']",
-                "button[aria-label*='发送']",
-                "div[class*='send-btn']",
-            ]:
-                try:
-                    btns = driver.find_elements(By.CSS_SELECTOR, selector)
-                    for btn in btns:
-                        try:
-                            if btn.is_displayed():
-                                btn.click()
-                                sent = True
-                                break
-                        except Exception:
-                            continue
-                    if sent:
-                        break
-                except Exception:
-                    continue
-
-        time.sleep(2)
-        try:
-            all_windows = driver.window_handles
-            if len(all_windows) > 1:
-                driver.switch_to.window(all_windows[-1])
-        except Exception:
-            pass
-
-        if time.time() - start_time > _PREDICT_TIMEOUT:
-            return False, "预测超时（发送阶段过长）"
-
-        print(f"  🤖 等待豆包回复（可能需要10-60秒）...")
-        found_reply = False
-        max_wait = min(60, _PREDICT_TIMEOUT - int(time.time() - start_time))
-        wait_attempts = max_wait // 3
-        for attempt in range(wait_attempts):
-            if time.time() - start_time > _PREDICT_TIMEOUT:
-                break
-            time.sleep(3)
-            try:
-                current_text = driver.find_element(By.TAG_NAME, "body").text
-                current_len = len(current_text)
-
-                has_suggestions = any(kw in current_text for kw in [
-                    "如何判断", "有哪些方法", "如何结合",
-                    "如何设置", "什么是", "为什么",
-                    "投资建议", "市场观点", "技术分析",
-                ])
-
-                if has_suggestions and current_len > before_len + 200:
-                    found_reply = True
-                    print(f"  🤖 检测到豆包回复完成（第{attempt*3}秒）")
-                    break
-
-                if current_len > before_len + 500:
-                    found_reply = True
-                    print(f"  🤖 检测到内容增长（第{attempt*3}秒）")
-                    break
-
-            except Exception:
-                continue
-
-        if not found_reply:
-            print(f"  ⚠️ 未检测到回复完成标志，尝试提取现有内容...")
-
-        time.sleep(2)
-
-        raw_text = None
-        for retry in range(3):
-            try:
-                raw_text = driver.find_element(By.TAG_NAME, "body").text
-                if raw_text:
-                    break
-            except Exception:
-                time.sleep(1)
-
-        if not raw_text:
-            return False, "无法获取页面内容"
-
-        login_indicators_2 = ["登录", "下载电脑版", "注册账号", "验证码登录"]
-        if sum(1 for ind in login_indicators_2 if ind in raw_text) >= 2 and len(raw_text) < 1000:
-            print(f"  ⚠️ 回复过程中页面跳转到登录页，豆包会话可能已过期")
-            return False, "豆包登录已过期，请重新运行 `python stock_monitor_multi.py --doubao-login` 登录"
-
-        idx = raw_text.find(prompt)
-        if idx >= 0:
-            after = raw_text[idx + len(prompt):]
-        else:
-            short_marker = f"分析{name}"
-            idx = raw_text.find(short_marker)
-            if idx >= 0:
-                after = raw_text[idx:]
-                lines = after.split("\n")
-                for i, line in enumerate(lines):
-                    if line.strip().startswith("【") or (len(line.strip()) > 15 and "股票" not in line and "当前价格" not in line):
-                        after = "\n".join(lines[i:])
-                        break
-            else:
-                after = raw_text
-
-        end_markers = [
-            "智谱(2513.HK)的股价在未来1-2周内可能会受到哪些因素的影响？",
-            "如何降低投资智谱",
-            "智谱(2513.HK)的股价在未来1-2周内可能会上涨吗？",
-            "比特币算力指数波动的原因是什么？",
-            "加拿大矿业监管部门发布的区域电力成本调整草案具体内容是什么？",
-            "比特币价格回调对Hut 8 Corp（HUT）的影响有多大？",
-            "海油发展股票的支撑位和阻力位会随时间变化吗？",
-            "海油发展股票的关键风险有哪些具体的应对策略？",
-            "油服板块的景气度对海油发展股票走势有多大影响？",
-            "首先需要明确",
-            "首先需明确",
-            "首先需要",
-            "首先需要明确的是",
-        ]
-        for marker in end_markers:
-            idx = after.find(marker)
-            if idx > 0:
-                after = after[:idx]
-                break
-
-        skip_patterns = [
-            "下载豆包", "AI 创作", "发消息", "快速", "PPT 生成",
-            "图像生成", "帮我写作", "翻译", "编程", "更多",
-            "内容由豆包", "本回答由AI生成", "仅供参考",
-            "仔细甄别", "谨慎投资", "体验更强大",
-            "豆包 - 字节跳动", "字节跳动旗下", "新对话", "发消息...",
-            "分析股票", "当前价格", "请按以下格式", "只输出这5部分内容",
-            "→",
-            "登录", "下载电脑版", "扫码登录", "手机号登录",
-            "关于豆包", "历史对话", "注册账号",
-        ]
-
-        clean_lines = []
-        for line in after.split("\n"):
-            line = line.strip()
-            if not line:
-                continue
-            if any(p in line for p in skip_patterns):
-                continue
-            if line.endswith("？") or line.endswith("?"):
-                if any(kw in line for kw in ["影响", "风险", "策略", "上涨", "下跌", "变化"]):
-                    continue
-            if len(line) < 5:
-                continue
-            clean_lines.append(line)
-
-        prediction = "\n".join(clean_lines).strip()
-
-        if prediction and len(prediction) > 100:
-            print(f"  🤖 豆包分析完成，提取到 {len(prediction)} 字符")
-            return True, prediction
-        else:
-            print(f"  ⚠️ 提取内容为空，原始文本长度={len(raw_text)}")
-            print(f"  ⚠️ prompt后内容前200字: {after[:200]}")
-            return False, "未能获取到有效预测内容，豆包可能未回复或回复被过滤"
-
-    except Exception as e:
-        return False, f"预测失败: {str(e)}"
-    finally:
-        if driver:
-            try:
-                driver.quit()
-            except Exception:
-                pass
+    print(f"  🤖 正在通过AI分析 {name}({symbol})...")
+    return qianfan_predict_stock(symbol, name, market, price, price_lower, price_upper, username=username)
 
 
 # ==================== 通知层 ====================
@@ -3049,79 +2724,32 @@ class WebHandler(BaseHTTPRequestHandler):
 
             def _run_briefing():
                 _store_task_result(task_id, "running")
-                results = []
-                for idx, stock_cfg in enumerate(predict_stocks):
-                    symbol = stock_cfg["symbol"]
-                    name = stock_cfg.get("name", symbol)
-                    market = stock_cfg.get("market", "US")
-                    price = status.get(symbol, {}).get("price", 0)
-                    price_lower = stock_cfg.get("price_lower", 0)
-                    price_upper = stock_cfg.get("price_upper", 0)
-
-                    print(f"  🤖 正在分析 {name}({symbol})...")
-                    success, text = predict_stock_trend(symbol, name, market, price, price_lower, price_upper, username=username)
-                    if success:
-                        results.append({"name": name, "symbol": symbol, "price": price, "prediction": text})
-                        print(f"  ✅ {name} 分析完成")
-                    else:
-                        results.append({"name": name, "symbol": symbol, "price": price, "prediction": f"分析失败: {text}"})
-                        print(f"  ❌ {name} 分析失败: {text}")
-                    _store_task_result(task_id, "running", result={"progress": idx+1, "total": len(predict_stocks), "results": results})
-
-                now = datetime.now().strftime("%Y-%m-%d %H:%M")
-                date_str = datetime.now().strftime("%Y年%m月%d日")
-
-                html_parts = [
-                    f'<div style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:600px;margin:0 auto;padding:16px;background:#fff">',
-                    f'<h2 style="color:#1a73e8;border-bottom:2px solid #1a73e8;padding-bottom:8px;margin:0 0 8px">🤖 AI走势预测汇总 - {date_str}</h2>',
-                    f'<p style="color:#666;font-size:13px;margin:0 0 16px">生成时间: {now} | 共 {len(results)} 只股票 | 数据来源: 豆包AI</p>',
-                ]
-
-                for i, r in enumerate(results):
-                    prediction = r["prediction"]
-                    prediction = prediction.replace("【新闻依据】", "<b>📰 新闻依据</b><br>")
-                    prediction = prediction.replace("【走势判断】", "<b>📈 走势判断</b><br>")
-                    prediction = prediction.replace("【目标价位】", "<b>🎯 目标价位</b><br>")
-                    prediction = prediction.replace("【支撑阻力】", "<b>⚖️ 支撑阻力</b><br>")
-                    prediction = prediction.replace("【风险提示】", "<b>⚠️ 风险提示</b><br>")
-                    prediction = prediction.replace("\n", "<br>")
-
-                    html_parts.append(
-                        f'<div style="margin:16px 0;padding:16px;background:#fff;border-radius:12px;box-shadow:0 2px 8px rgba(0,0,0,0.1);border:1px solid #e0e0e0">'
-                        f'<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;padding-bottom:12px;border-bottom:2px solid #1a73e8">'
-                        f'<h3 style="margin:0;color:#1a73e8;font-size:18px">{r["name"]} <span style="font-size:14px;color:#666">{r["symbol"]}</span></h3>'
-                        f'<span style="font-size:16px;font-weight:bold;color:#333">${r["price"]}</span>'
-                        f'</div>'
-                        f'<div style="font-size:14px;line-height:1.8;color:#333">{prediction}</div>'
-                        f'</div>'
-                    )
-                    if i < len(results) - 1:
-                        html_parts.append(f'<hr style="border:none;border-top:1px dashed #ccc;margin:20px 0">')
-
-                html_parts.append(
-                    f'<p style="color:#999;font-size:11px;text-align:center;margin-top:24px;padding-top:16px;border-top:1px solid #eee">'
-                    f'⚠️ 以上预测由豆包AI生成，仅供参考，不构成投资建议</p></div>'
-                )
-
-                full_html = "\n".join(html_parts)
-
+                
+                success, full_html = qianfan_generate_briefing(predict_stocks, status, username=username)
+                
+                if not success:
+                    msg = f"简报生成失败: {full_html}"
+                    _store_task_result(task_id, "completed", result={"message": msg, "results": []})
+                    print(f"  ❌ {msg}")
+                    return
+                
                 feishu_sent = False
                 if feishu_app_id and feishu_app_secret:
                     try:
+                        date_str = datetime.now().strftime("%Y年%m月%d日")
                         send_notification(config, f"🤖 AI走势预测汇总 - {date_str}", full_html)
                         feishu_sent = True
                     except Exception as e:
                         print(f"  📱 飞书推送异常: {e}")
 
-                success_count = sum(1 for r in results if not r["prediction"].startswith("分析失败"))
-                msg = f"AI预测汇总已生成（{success_count}/{len(results)}只成功）"
+                msg = "简报已生成"
                 if not feishu_app_id or not feishu_app_secret:
-                    msg += "，飞书未配置，请先在设置中填写飞书 App ID 和 App Secret"
+                    msg += "，飞书未配置"
                 elif not feishu_sent:
                     msg += "，飞书推送失败"
                 else:
                     msg += "，已发送飞书"
-                _store_task_result(task_id, "completed", result={"message": msg, "results": results})
+                _store_task_result(task_id, "completed", result={"message": msg, "results": [{"html": full_html}]})
 
             t = threading.Thread(target=_run_briefing, daemon=True)
             t.start()
@@ -3158,12 +2786,12 @@ class WebHandler(BaseHTTPRequestHandler):
         price = monitor.stock_status.get(symbol, {}).get("price", 0)
         price_lower = stock_cfg.get("price_lower", 0)
         price_upper = stock_cfg.get("price_upper", 0)
-        if price <= 0:
-            shared_cache.refresh_now()
-            cached = shared_cache.get_price(symbol)
-            if cached:
-                monitor.stock_status[symbol] = cached.copy()
-                price = cached.get("price", 0)
+        # 强制刷新该股票的最新价格，确保AI分析用的价格和页面一致
+        shared_cache._fetch_one(symbol, stock_cfg)
+        cached = shared_cache.get_price(symbol)
+        if cached and cached.get("price"):
+            monitor.stock_status[symbol] = cached.copy()
+            price = cached["price"]
 
         task_id = _new_task_id()
         _store_task_result(task_id, "pending")
@@ -3177,10 +2805,11 @@ class WebHandler(BaseHTTPRequestHandler):
                     feishu_app_id = config.get("feishu_app_id", "")
                     feishu_app_secret = config.get("feishu_app_secret", "")
                     if feishu_app_id and feishu_app_secret:
+                        cur = {"US": "USD", "HK": "HKD", "CN": "CNY"}.get(market, "")
                         html = f"""
                         <h3>🤖 AI走势预测 - {name} ({symbol})</h3>
-                        <p><b>当前价格：</b>${price}</p>
-                        <p><b>监控区间：</b>${price_lower} ~ ${price_upper}</p>
+                        <p><b>当前价格：</b>{price} {cur}</p>
+                        <p><b>监控区间：</b>{price_lower} ~ {price_upper} {cur}</p>
                         <hr>
                         <p style="white-space:pre-wrap">{text}</p>
                         """
@@ -4224,7 +3853,7 @@ setInterval(load, 30000);
 # ==================== 定时简报调度器 ====================
 
 def _generate_global_briefing():
-    """生成全局每日简报（包含未来事件提醒+所有选中股票分析）"""
+    """生成全局每日简报"""
     try:
         # 获取所有用户
         users = []
@@ -4266,147 +3895,18 @@ def _generate_global_briefing():
                 
                 print(f"  📋 生成 {username} 的每日简报，共 {len(predict_stocks)} 只股票...")
                 
-                # 1. 先生成未来事件提醒部分
-                event_prompt = (
-                    "请列出未来7天内可能影响以下股票的重要事件：\n"
-                    + "\n".join([f"- {s.get('name', s['symbol'])} ({s['symbol']})" for s in predict_stocks])
-                    + "\n\n请重点包括："
-                    + "\n1. 即将召开的国际会议（美联储议息、G20、APEC等）"
-                    + "\n2. 各公司即将发布的重要公告（财报、产品发布、股东大会等）"
-                    + "\n3. 中美经贸关系最新动态"
-                    + "\n4. 行业重大政策变化"
-                    + "\n5. 重要宏观经济数据发布时间"
-                    + "\n\n每项需说明：事件时间、预期内容、对科技股的潜在影响。"
-                    + "\n字数不限，尽可能详细。"
-                )
+                # 使用AI生成完整简报
+                success, full_html = qianfan_generate_briefing(predict_stocks, status, username=username)
                 
-                event_text = "（事件提醒暂不可用）"
-                event_driver = None
-                try:
-                    from selenium import webdriver
-                    from selenium.webdriver.common.by import By
-                    from selenium.webdriver.common.keys import Keys
-                    from selenium.webdriver.chrome.options import Options
-                    from selenium.webdriver.support.ui import WebDriverWait
-                    from selenium.webdriver.support import expected_conditions as EC
-                    
-                    chrome_options = Options()
-                    chrome_options.add_argument("--headless=new")
-                    chrome_options.add_argument("--no-sandbox")
-                    chrome_options.add_argument("--disable-dev-shm-usage")
-                    chrome_options.add_argument("--disable-gpu")
-                    chrome_options.add_argument("--window-size=1920,1080")
-                    chrome_options.add_argument(f"--user-data-dir={_get_doubao_profile_dir(username)}")
-                    chrome_options.add_argument("--proxy-server=direct://")
-                    chrome_options.page_load_strategy = 'eager'
-                    
-                    event_driver = webdriver.Chrome(options=chrome_options)
-                    event_driver.set_page_load_timeout(30)
-                    event_driver.get("https://www.doubao.com/chat/")
-                    time.sleep(3)
-                    
-                    wait = WebDriverWait(event_driver, 10)
-                    input_el = None
-                    for selector in ["div[contenteditable='true']", "textarea", "[placeholder*='发消息']"]:
-                        try:
-                            els = event_driver.find_elements(By.CSS_SELECTOR, selector)
-                            for el in els:
-                                if el.is_displayed():
-                                    input_el = el
-                                    break
-                        except Exception:
-                            continue
-                        if input_el:
-                            break
-                    
-                    if input_el:
-                        input_el.click()
-                        time.sleep(0.3)
-                        input_el.send_keys(event_prompt)
-                        time.sleep(0.5)
-                        input_el.send_keys(Keys.ENTER)
-                        
-                        for attempt in range(12):
-                            time.sleep(5)
-                            try:
-                                current_text = event_driver.find_element(By.TAG_NAME, "body").text
-                                if len(current_text) > 500 and any(kw in current_text for kw in ["影响", "事件", "会议", "发布"]):
-                                    event_text = current_text
-                                    print(f"  📅 事件提醒获取完成（第{attempt*5}秒）")
-                                    break
-                            except Exception:
-                                continue
-                except Exception as e:
-                    print(f"  ⚠️ 获取事件提醒失败: {e}")
-                    event_text = "（事件提醒获取失败）"
-                finally:
-                    if event_driver:
-                        try:
-                            event_driver.quit()
-                        except Exception:
-                            pass
+                if not success:
+                    print(f"  ❌ {username} 简报生成失败: {full_html}")
+                    continue
                 
-                # 2. 逐只分析股票
-                results = []
-                for stock_cfg in predict_stocks:
-                    symbol = stock_cfg["symbol"]
-                    name = stock_cfg.get("name", symbol)
-                    market = stock_cfg.get("market", "US")
-                    price = status.get(symbol, {}).get("price", 0)
-                    price_lower = stock_cfg.get("price_lower", 0)
-                    price_upper = stock_cfg.get("price_upper", 0)
-                    
-                    success, text = predict_stock_trend(symbol, name, market, price, price_lower, price_upper, username=username)
-                    if success:
-                        results.append({"name": name, "symbol": symbol, "price": price, "prediction": text})
-                
-                # 3. 汇总生成简报
                 now = datetime.now().strftime("%Y-%m-%d %H:%M")
                 date_str = datetime.now().strftime("%Y年%m月%d日")
                 is_morning = datetime.now().hour < 12
                 time_label = "早报" if is_morning else "晚报"
                 
-                html_parts = [
-                    f'<div style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:600px;margin:0 auto;padding:16px;background:#fff">',
-                    f'<h2 style="color:#1a73e8;border-bottom:2px solid #1a73e8;padding-bottom:8px;margin:0 0 8px">📋 每日简报{time_label} - {date_str}</h2>',
-                    f'<p style="color:#666;font-size:13px;margin:0 0 16px">生成时间: {now} | 共 {len(results)} 只股票</p>',
-                ]
-                
-                # 添加未来事件提醒
-                html_parts.append('<div style="margin:16px 0;padding:16px;background:#f0f7ff;border-radius:12px;border:1px solid #1a73e8">')
-                html_parts.append('<h3 style="color:#1a73e8;margin:0 0 12px">📅 未来重要事件提醒</h3>')
-                html_parts.append(f'<div style="font-size:14px;line-height:1.8;color:#333">{event_text.replace(chr(10), "<br>")}</div>')
-                html_parts.append('</div>')
-                
-                # 添加个股分析
-                html_parts.append('<h3 style="color:#333;margin:24px 0 16px;border-bottom:1px solid #eee;padding-bottom:8px">📈 个股走势分析</h3>')
-                
-                for i, r in enumerate(results):
-                    prediction = r["prediction"]
-                    prediction = prediction.replace("【新闻分析】", "<b>📰 新闻分析</b><br>")
-                    prediction = prediction.replace("【未来事件影响】", "<b>🔮 未来事件影响</b><br>")
-                    prediction = prediction.replace("【走势判断】", "<b>📈 走势判断</b><br>")
-                    prediction = prediction.replace("【目标价位】", "<b>🎯 目标价位</b><br>")
-                    prediction = prediction.replace("【支撑阻力】", "<b>⚖️ 支撑阻力</b><br>")
-                    prediction = prediction.replace("【风险提示】", "<b>⚠️ 风险提示</b><br>")
-                    prediction = prediction.replace("\n", "<br>")
-                    
-                    html_parts.append(
-                        f'<div style="margin:16px 0;padding:16px;background:#fff;border-radius:12px;box-shadow:0 2px 8px rgba(0,0,0,0.1);border:1px solid #e0e0e0">'
-                        f'<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;padding-bottom:12px;border-bottom:2px solid #1a73e8">'
-                        f'<h4 style="margin:0;color:#1a73e8;font-size:16px">{r["name"]} <span style="font-size:13px;color:#666">{r["symbol"]}</span></h4>'
-                        f'<span style="font-size:15px;font-weight:bold;color:#333">${r["price"]}</span>'
-                        f'</div>'
-                        f'<div style="font-size:13px;line-height:1.8;color:#333">{prediction}</div>'
-                        f'</div>'
-                    )
-                
-                html_parts.append(
-                    f'<p style="color:#999;font-size:11px;text-align:center;margin-top:24px;padding-top:16px;border-top:1px solid #eee">'
-                    f'⚠️ 以上分析由豆包AI生成，仅供参考，不构成投资建议</p></div>'
-                )
-                
-                full_html = "\n".join(html_parts)
                 send_notification(config, f"📋 每日简报{time_label} - {date_str}", full_html)
                 print(f"  ✅ {username} 的简报已发送")
                 
@@ -4471,65 +3971,7 @@ def get_local_ip():
         return "127.0.0.1"
 
 
-def doubao_login(username=None):
-    """打开非 headless 的 Chrome 浏览器供用户手动登录豆包，登录后 Cookie 保存到 DOUBAO_PROFILE_DIR"""
-    try:
-        from selenium import webdriver
-        from selenium.webdriver.chrome.options import Options
-    except ImportError:
-        print("  ❌ 请先安装 selenium: pip3 install selenium")
-        return
-
-    profile_dir = _get_doubao_profile_dir(username)
-
-    print()
-    print("=" * 55)
-    print("  🤖 豆包登录工具")
-    print("=" * 55)
-    print()
-    print(f"  📁 Cookie 保存目录: {profile_dir}")
-    if username:
-        print(f"  👤 用户: {username}")
-    print(f"  🌐 即将打开豆包网页，请在浏览器中手动登录")
-    print(f"  ⚠️  登录成功后请关闭浏览器窗口，Cookie 会自动保存")
-    print()
-
-    chrome_options = Options()
-    chrome_options.add_argument(f"--user-data-dir={profile_dir}")
-    chrome_options.add_argument("--no-sandbox")
-    chrome_options.add_argument("--window-size=1280,900")
-    chrome_options.add_argument("--proxy-server=direct://")
-
-    driver = None
-    try:
-        driver = webdriver.Chrome(options=chrome_options)
-        driver.get("https://www.doubao.com/chat/")
-        print("  ⏳ 等待浏览器关闭...")
-        while True:
-            try:
-                _ = driver.current_url
-                time.sleep(2)
-            except Exception:
-                break
-        print("  ✅ 浏览器已关闭，Cookie 已保存到 " + profile_dir)
-        print("  ✅ 下次 AI 预测将自动使用此登录状态")
-    except Exception as e:
-        print(f"  ❌ 启动浏览器失败: {e}")
-        print(f"  💡 请确保已安装 Chrome 浏览器和对应版本的 ChromeDriver")
-    finally:
-        if driver:
-            try:
-                driver.quit()
-            except Exception:
-                pass
-
-
 def main():
-    if "--doubao-login" in sys.argv:
-        idx = sys.argv.index("--doubao-login")
-        username = sys.argv[idx + 1] if idx + 1 < len(sys.argv) and not sys.argv[idx + 1].startswith("--") else None
-        doubao_login(username)
-        return
 
     print("=" * 55)
     print("  📊 Stock Monitor 多股票监控 v4 (多用户版)")
